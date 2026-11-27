@@ -717,7 +717,30 @@ def _worker() -> None:
             log.exception("worker crashed on job %s", job.get("job_id"))
 
 
-threading.Thread(target=_worker, daemon=True).start()
+_worker_lock = threading.Lock()
+_worker_started = False
+
+
+def _ensure_worker() -> None:
+    """Start the background worker in THIS process, on first request.
+
+    Never start it at import: uWSGI loads the app in the master and
+    then forks the worker that serves requests, and threads do not
+    survive fork. A thread started at import lives in the master
+    only, idling on the master's own (empty) queue, while jobs pile
+    up forever in the serving worker's queue (seen live 2026-11-28:
+    queued 3, done 0, failed 0, zero worker log lines). Starting
+    lazily from dispatch() runs in the process that serves requests.
+    """
+    global _worker_started
+    if _worker_started:
+        return
+    with _worker_lock:
+        if _worker_started:
+            return
+        threading.Thread(target=_worker, daemon=True).start()
+        _worker_started = True
+
 
 # Reload any jobs persisted before a worker restart (see Task 2).
 _recover_persisted_jobs()
@@ -858,6 +881,7 @@ def dispatch(
     method: str, path: str, headers: dict, body: bytes | None
 ) -> tuple[int, dict]:
     """Single entry point for both shims (http.server + WSGI)."""
+    _ensure_worker()
     p = urllib.parse.urlparse(path).path
     if method == "GET" and p == "/health":
         return handle_health()
