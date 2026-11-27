@@ -24,6 +24,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -179,6 +180,9 @@ def main():
     env["OCRSPACE_API_URL"] = f"http://127.0.0.1:{FAKE_OCR_PORT}/parse/image"
     env["CONVERTER_PORT"] = str(LITE_PORT)
     env["CONVERTER_HOST"] = "127.0.0.1"
+    # Keep persisted job files out of the repo (and out of other runs).
+    jobs_dir = tempfile.mkdtemp(prefix="conv-lite-jobs-")
+    env["CONVERTER_JOBS_DIR"] = jobs_dir
     proc = subprocess.Popen(
         [sys.executable, str(LITE_DIR / "server_lite.py")],
         env=env,
@@ -311,6 +315,21 @@ def main():
         check("GET /txt returns text", status == 200 and "FAKE OCR TEXT" in json.loads(body).get("txt", ""), f"got {status}")
         status, _ = http("GET", f"http://127.0.0.1:{LITE_PORT}/job/{job_id}")
         check("GET /job without secret -> 401", status == 401, f"got {status}")
+
+        # --- disk persistence (job record + input + result on disk) ---
+        job_dir = Path(jobs_dir) / job_id
+        check(
+            "job persisted: record.json on disk",
+            (job_dir / "record.json").is_file(),
+        )
+        check(
+            "job persisted: input.bin on disk",
+            (job_dir / "input.bin").is_file(),
+        )
+        check(
+            "job persisted: result.json on disk",
+            (job_dir / "result.json").is_file(),
+        )
 
         # --- oversized input -> 413 ---
         big = b"0" * (11 * 1024 * 1024)

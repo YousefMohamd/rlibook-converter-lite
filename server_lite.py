@@ -47,10 +47,23 @@ OCR ENGINE — OCR.space free tier (api.ocr.space/parse/image):
 
 NO permanent file storage: input bytes, page renders and the EPUB
 live in memory only and are dropped when the job result expires
-(24 h, max 8 jobs / 64 MB kept). Stage 2 (later, separate phase)
-adds DOCX output, R2 TTL-7d storage and the Mini App improvement
-loop. The heavy GPU engines (Qari / PaddleOCR-VL / Unlimited)
-stay PARKED — they do not fit any free CPU host.
+(24 h, max 8 jobs / 64 MB kept). ... except that is no longer
+true: jobs are ALSO persisted to disk (CONVERTER_JOBS_DIR,
+default jobs/ next to this file) so a worker reload never silently
+loses a job — GET /job and /txt answer from disk when the
+in-memory entry is gone, and a job cut off mid-flight is marked
+failed (interrupted_by_reload) with a failed callback to the bot.
+Stage 2 (later, separate phase) adds DOCX output, R2 TTL-7d
+storage and the Mini App improvement loop. The heavy GPU engines
+(Qari / PaddleOCR-VL / Unlimited) stay PARKED — they do not fit
+any free CPU host.
+
+WSGI: wsgi.py exposes `application` for PythonAnywhere (WSGI-only
+host). It is a thin shim over the framework-independent core in
+this file (dispatch / handle_*); the stdlib http.server Handler
+below is the other thin shim. All routing, validation and
+business logic lives in the core so the two entry points cannot
+drift.
 
 SECURITY: refuses to start without CONVERTER_SECRET. /convert,
 /job and /txt all require it. Never run without the secret set.
@@ -65,12 +78,14 @@ import logging
 import os
 import queue
 import re
+import shutil
 import sys
 import threading
 import time
 import urllib.parse
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 import zipfile
 
@@ -110,6 +125,18 @@ if OCRSPACE_KEY == "helloworld":
     )
 
 MAX_INPUT_BYTES = MAX_INPUT_MB * 1024 * 1024
+
+# ---------------------------------------------------------------- jobs dir
+# Disk-persisted jobs (PythonAnywhere: the WSGI worker is reloaded
+# regularly and in-memory state does not survive a reload). Default
+# is a jobs/ directory next to this file — writable under the app
+# home on PythonAnywhere. Override with CONVERTER_JOBS_DIR. Never
+# /tmp as the primary store: it may be wiped while the app is idle.
+JOBS_DIR = Path(
+    os.environ.get("CONVERTER_JOBS_DIR")
+    or Path(__file__).resolve().parent / "jobs"
+)
+_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 # ---------------------------------------------------------------- EPUB
 # Stdlib-only EPUB 3 builder, copied verbatim from
@@ -415,10 +442,90 @@ _results_lock = threading.Lock()
 _stats = {"done": 0, "failed": 0}
 
 
+def _job_dir(job_id: str) -> Path | None:
+    """Per-job directory, or None for an unsafe job id (never let a
+    client-supplied id escape JOBS_DIR)."""
+    if not _JOB_ID_RE.match(job_id) or ".." in job_id:
+        return None
+    return JOBS_DIR / job_id
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """Write via a temp file + rename so a reload never sees a
+    half-written record."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def _persist_record(job_id: str, record: dict) -> None:
+    d = _job_dir(job_id)
+    if d is None:
+        raise ValueError("unsafe job id")
+    _atomic_write(d / "record.json", json.dumps(record).encode())
+
+
+def _persist_input(job_id: str, data: bytes) -> None:
+    d = _job_dir(job_id)
+    if d is None:
+        raise ValueError("unsafe job id")
+    _atomic_write(d / "input.bin", data)
+
+
+def _persist_result(job_id: str, result: dict) -> None:
+    d = _job_dir(job_id)
+    if d is None:
+        raise ValueError("unsafe job id")
+    _atomic_write(d / "result.json", json.dumps(result).encode())
+
+
+def _load_result_from_disk(job_id: str) -> dict | None:
+    """Finished-job result from disk, or None (missing / corrupt /
+    expired — an expired one is deleted on the spot)."""
+    d = _job_dir(job_id)
+    if d is None:
+        return None
+    try:
+        raw = (d / "result.json").read_bytes()
+    except OSError:
+        return None
+    try:
+        result = json.loads(raw)
+    except ValueError:
+        return None
+    if time.time() - float(result.get("at", 0)) > JOB_TTL_S:
+        shutil.rmtree(d, ignore_errors=True)
+        return None
+    return result
+
+
+def _load_input_from_disk(job_id: str) -> bytes | None:
+    d = _job_dir(job_id)
+    if d is None:
+        return None
+    try:
+        return (d / "input.bin").read_bytes()
+    except OSError:
+        return None
+
+
+def _delete_job_files(job_id: str) -> None:
+    d = _job_dir(job_id)
+    if d is not None:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def _store_result(job_id: str, result: dict) -> None:
     with _results_lock:
-        _results[job_id] = {**result, "at": time.time()}
-        # Bound memory: evict oldest beyond count / size caps.
+        stored = {**result, "at": time.time()}
+        _results[job_id] = stored
+        try:
+            _persist_result(job_id, stored)
+        except Exception:  # noqa: BLE001 — disk failure must not lose the callback
+            log.exception("persist result failed for job %s", job_id)
+        # Bound memory AND disk: evict oldest beyond count / size caps.
         total = sum(len(r.get("epub_b64", "")) for r in _results.values())
         while (
             len(_results) > JOB_KEEP_N
@@ -427,15 +534,76 @@ def _store_result(job_id: str, result: dict) -> None:
             oldest = min(_results, key=lambda k: _results[k]["at"])
             total -= len(_results[oldest].get("epub_b64", ""))
             del _results[oldest]
+            _delete_job_files(oldest)
         # Expire >24 h.
         now = time.time()
         for k in [k for k, r in _results.items() if now - r["at"] > JOB_TTL_S]:
             del _results[k]
+            _delete_job_files(k)
 
 
 def _get_result(job_id: str) -> dict | None:
+    """In-memory fast path, disk fallback (survives a reload)."""
     with _results_lock:
-        return _results.get(job_id)
+        res = _results.get(job_id)
+        if res is not None:
+            return res
+        res = _load_result_from_disk(job_id)
+        if res is not None:
+            _results[job_id] = res
+        return res
+
+
+def _recover_persisted_jobs() -> None:
+    """Startup: reload persisted jobs. A job WITH a result resumes
+    as readable; a queued/processing job with NO result was cut off
+    by a worker reload — mark it failed (interrupted_by_reload)
+    and tell the bot via the existing 3-retry callback, in a
+    background thread so startup is never blocked. Never silent."""
+    if not JOBS_DIR.is_dir():
+        return
+    for d in sorted(JOBS_DIR.iterdir()):
+        if not d.is_dir():
+            continue
+        job_id = d.name
+        if _job_dir(job_id) is None:
+            continue
+        try:
+            record = json.loads((d / "record.json").read_bytes())
+        except (OSError, ValueError):
+            continue
+        if (d / "result.json").exists():
+            result = _load_result_from_disk(job_id)
+            if result is None:
+                continue  # finished but expired — already cleaned up
+            with _results_lock:
+                _results[job_id] = result
+                if result.get("status") == "done":
+                    _stats["done"] += 1
+                elif result.get("status") == "failed":
+                    _stats["failed"] += 1
+            log.info("recovered finished job %s from disk", job_id)
+            continue
+        if record.get("status") in ("queued", "processing"):
+            payload = {
+                "job_id": job_id,
+                "status": "failed",
+                "error": "interrupted_by_reload",
+            }
+            _store_result(job_id, payload)
+            with _results_lock:
+                _stats["failed"] += 1
+            log.warning(
+                "job %s interrupted by reload — marked failed, notifying bot",
+                job_id,
+            )
+            callback_url = (record.get("callback_url") or "").strip()
+            if callback_url:
+                threading.Thread(
+                    target=post_callback,
+                    args=(callback_url, payload),
+                    daemon=True,
+                ).start()
 
 
 def post_callback(callback_url: str, payload: dict) -> bool:
@@ -489,7 +657,11 @@ def _process_job(job: dict) -> None:
     filename = job["filename"]
     language = _ocr_language(job.get("language_override", "auto"))
     try:
-        data = job["data"]
+        # In-memory bytes when queued in this process; disk when the
+        # job was re-queued after a reload.
+        data = job.get("data") or _load_input_from_disk(job_id)
+        if data is None:
+            raise RuntimeError("input_lost")
         mime = job.get("mime", "application/pdf")
         t0 = time.time()
         if mime.startswith("image/"):
@@ -547,8 +719,162 @@ def _worker() -> None:
 
 threading.Thread(target=_worker, daemon=True).start()
 
+# Reload any jobs persisted before a worker restart (see Task 2).
+_recover_persisted_jobs()
 
-# ---------------------------------------------------------------- HTTP
+
+# ---------------------------------------------------------------- core
+# Framework-independent request core: pure functions over
+# (method, path, headers, body). Both the stdlib http.server shim
+# below and wsgi.py call dispatch(); ALL routing, validation and
+# business logic lives here so the two entry points cannot drift.
+# headers is a plain dict with LOWER-CASED keys (see _norm_headers).
+# Every handler returns (http_status, json_payload_dict).
+
+def _norm_headers(headers) -> dict:
+    try:
+        items = headers.items()
+    except AttributeError:
+        items = []
+    return {str(k).lower(): str(v) for k, v in items}
+
+
+def _auth_ok(headers: dict) -> bool:
+    return headers.get("authorization", "") == f"Bearer {SECRET}"
+
+
+def handle_health() -> tuple[int, dict]:
+    return 200, {
+        "ok": True,
+        "engine": "ocr-space",
+        "queued": jobs.qsize(),
+        "engines": {"ocr-space": {
+            "available": True,
+            "note": "free tier 25k/mo, 500/day/IP, 1MB, 3pp/call",
+        }},
+        "quota": {
+            "calls_today": _calls_count_today(),
+            "daily_cap": OCR_DAILY_CAP,
+        },
+        "jobs": dict(_stats),
+    }
+
+
+def handle_convert(headers: dict, body: bytes | None) -> tuple[int, dict]:
+    if not _auth_ok(headers):
+        return 401, {"ok": False, "error": "unauthorized"}
+    job_id = (headers.get("x-convert-job-id") or "").strip()
+    if not job_id:
+        return 400, {"ok": False, "error": "missing job id"}
+    if _job_dir(job_id) is None:
+        return 400, {"ok": False, "error": "invalid job id"}
+    callback_url = (headers.get("x-convert-callback") or "").strip()
+    if not callback_url:
+        return 400, {"ok": False, "error": "missing callback"}
+    filename = urllib.parse.unquote(
+        headers.get("x-convert-filename") or "book.pdf"
+    )
+    language = (headers.get("x-convert-language") or "auto").strip().lower()
+    mime = (headers.get("content-type") or "application/pdf").split(";")[0].strip()
+    if mime not in (
+        "application/pdf",
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+    ):
+        return 400, {"ok": False, "error": "unsupported type"}
+    if body is None or len(body) == 0:
+        return 400, {"ok": False, "error": "no file supplied"}
+    if len(body) > MAX_INPUT_BYTES:
+        return 413, {"ok": False, "error": "file too large"}
+    # Persist record + input BEFORE queueing, so a reload between
+    # here and processing still recovers (or fails loudly).
+    record = {
+        "job_id": job_id,
+        "filename": filename,
+        "mime": mime,
+        "language_override": language,
+        "callback_url": callback_url,
+        "created_at": time.time(),
+        "status": "queued",
+    }
+    try:
+        _persist_input(job_id, body)
+        _persist_record(job_id, record)
+    except Exception:  # noqa: BLE001 — accept no job we cannot recover
+        log.exception("persist failed for job %s", job_id)
+        return 500, {"ok": False, "error": "persist_failed"}
+    jobs.put({
+        "job_id": job_id,
+        "filename": filename,
+        "mime": mime,
+        "data": body,
+        "callback_url": callback_url,
+        "language_override": language,
+    })
+    log.info(
+        "job %s queued: %s (%d bytes, %s)",
+        job_id,
+        filename,
+        len(body),
+        mime,
+    )
+    return 202, {"job_id": job_id}
+
+
+def handle_job(headers: dict, job_id: str) -> tuple[int, dict]:
+    if not _auth_ok(headers):
+        return 401, {"ok": False, "error": "unauthorized"}
+    res = _get_result(job_id)
+    if not res:
+        return 404, {"ok": False, "error": "unknown_job"}
+    return 200, {
+        "job_id": job_id,
+        "status": res.get("status"),
+        "filename": res.get("filename"),
+        "epub_b64": res.get("epub_b64", ""),
+        "quality": res.get("quality"),
+        "engine": res.get("engine"),
+        "language": res.get("language"),
+        "pages": res.get("pages"),
+        "error": res.get("error", ""),
+    }
+
+
+def handle_txt(headers: dict, job_id: str) -> tuple[int, dict]:
+    if not _auth_ok(headers):
+        return 401, {"ok": False, "error": "unauthorized"}
+    res = _get_result(job_id)
+    if not res:
+        return 404, {"ok": False, "error": "unknown_job"}
+    return 200, {
+        "job_id": job_id,
+        "status": res.get("status"),
+        "txt": res.get("txt", ""),
+    }
+
+
+def dispatch(
+    method: str, path: str, headers: dict, body: bytes | None
+) -> tuple[int, dict]:
+    """Single entry point for both shims (http.server + WSGI)."""
+    p = urllib.parse.urlparse(path).path
+    if method == "GET" and p == "/health":
+        return handle_health()
+    if method == "GET" and (p.startswith("/job/") or p.startswith("/txt/")):
+        job_id = p.split("/", 2)[2] if p.count("/") >= 2 else ""
+        if not job_id:
+            return 404, {"ok": False, "error": "not_found"}
+        if p.startswith("/txt/"):
+            return handle_txt(headers, job_id)
+        return handle_job(headers, job_id)
+    if method == "POST" and p == "/convert":
+        return handle_convert(headers, body)
+    return 404, {"ok": False, "error": "not_found"}
+
+
+# ---------------------------------------------------------------- HTTP shim
+# Thin wrapper over the core above — no business logic here.
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:  # keep stdout clean
         pass
@@ -561,57 +887,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _auth_ok(self) -> bool:
-        auth = self.headers.get("Authorization") or ""
-        return auth == f"Bearer {SECRET}"
-
     def do_GET(self) -> None:  # noqa: N802 — http.server naming
-        parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/health":
-            self._send_json(200, {
-                "ok": True,
-                "engine": "ocr-space",
-                "queued": jobs.qsize(),
-                "engines": {"ocr-space": {
-                    "available": True,
-                    "note": "free tier 25k/mo, 500/day/IP, 1MB, 3pp/call",
-                }},
-                "quota": {
-                    "calls_today": _calls_count_today(),
-                    "daily_cap": OCR_DAILY_CAP,
-                },
-                "jobs": dict(_stats),
-            })
-            return
-        if parsed.path.startswith("/job/") or parsed.path.startswith("/txt/"):
-            if not self._auth_ok():
-                self._send_json(401, {"ok": False, "error": "unauthorized"})
-                return
-            job_id = parsed.path.split("/", 2)[2]
-            res = _get_result(job_id)
-            if not res:
-                self._send_json(404, {"ok": False, "error": "unknown_job"})
-                return
-            if parsed.path.startswith("/txt/"):
-                self._send_json(200, {
-                    "job_id": job_id,
-                    "status": res.get("status"),
-                    "txt": res.get("txt", ""),
-                })
-            else:
-                self._send_json(200, {
-                    "job_id": job_id,
-                    "status": res.get("status"),
-                    "filename": res.get("filename"),
-                    "epub_b64": res.get("epub_b64", ""),
-                    "quality": res.get("quality"),
-                    "engine": res.get("engine"),
-                    "language": res.get("language"),
-                    "pages": res.get("pages"),
-                    "error": res.get("error", ""),
-                })
-            return
-        self._send_json(404, {"ok": False, "error": "not_found"})
+        status, payload = dispatch(
+            "GET", self.path, _norm_headers(self.headers), b""
+        )
+        self._send_json(status, payload)
 
     def _drain(self, length: int) -> bool:
         """Drain a body we are about to reject (keep-alive clean)."""
@@ -644,52 +924,14 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path != "/convert":
             self._send_json(404, {"ok": False, "error": "not_found"})
             return
-        if not self._auth_ok():
-            self._send_json(401, {"ok": False, "error": "unauthorized"})
-            return
-        job_id = (self.headers.get("X-Convert-Job-Id") or "").strip()
-        if not job_id:
-            self._send_json(400, {"ok": False, "error": "missing job id"})
-            return
-        callback_url = (self.headers.get("X-Convert-Callback") or "").strip()
-        if not callback_url:
-            self._send_json(400, {"ok": False, "error": "missing callback"})
-            return
-        filename = urllib.parse.unquote(
-            self.headers.get("X-Convert-Filename") or "book.pdf"
-        )
-        language = (
-            self.headers.get("X-Convert-Language") or "auto"
-        ).strip().lower()
-        mime = (self.headers.get("Content-Type") or "application/pdf").split(";")[0].strip()
-        if mime not in (
-            "application/pdf",
-            "image/jpeg",
-            "image/png",
-            "image/webp",
-        ):
-            self._send_json(400, {"ok": False, "error": "unsupported type"})
-            return
         data, status, err = self._read_upload()
         if data is None:
             self._send_json(status, {"ok": False, "error": err})
             return
-        jobs.put({
-            "job_id": job_id,
-            "filename": filename,
-            "mime": mime,
-            "data": data,
-            "callback_url": callback_url,
-            "language_override": language,
-        })
-        log.info(
-            "job %s queued: %s (%d bytes, %s)",
-            job_id,
-            filename,
-            len(data),
-            mime,
+        status, payload = dispatch(
+            "POST", self.path, _norm_headers(self.headers), data
         )
-        self._send_json(202, {"job_id": job_id})
+        self._send_json(status, payload)
 
 
 def main() -> None:

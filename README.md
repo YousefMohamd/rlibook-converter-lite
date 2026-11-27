@@ -8,22 +8,24 @@ the result back to the bot's `/convert-callback`.
 - **Engine:** OCR.space free tier (25,000 req/month, 500/day/IP,
   1 MB/file, 3 pages/PDF, Engine 2). PDFs are split into ≤3-page
   chunks, one call per chunk. No torch, no GPU, no local OCR.
-- **Host:** second app in the SAME Cloady free workspace as the
-  download proxy (no new provider, no card, no expiry). Sized
-  small: one Python process, ~50–150 MB RAM idle, CPU only while
-  a book is converting. Proxy + converter together must stay
-  inside the workspace free limits (0.5 vCPU / 1 GB RAM / 5 GB
-  SSD; 10 GB traffic, 1M requests, 4 CPU-hours, 360 GB-hours
-  memory per month) — if any limit is ever exceeded the WHOLE
-  workspace becomes billable, so watch the Cloady dashboard.
-- **Storage:** none. Bytes live in memory only; finished jobs are
-  kept at most 24 h (max 8 jobs / 64 MB), then dropped.
+- **Host:** PythonAnywhere free (Beginner) via `wsgi.py` — WSGI-only,
+  no Docker, no sleep (no keep-alive ping needed), no card at signup.
+  The Cloady second-app path was ruled out (the proxy already
+  subscribes the whole free 0.5 vCPU / 1 GB) and Render free was
+  ruled out (card gate at deploy). See `wsgi.py` for the setup.
+- **Storage:** jobs are persisted to disk (`CONVERTER_JOBS_DIR`,
+  default `jobs/` next to the code) so a worker reload never
+  silently loses a job: `GET /job` and `GET /txt` answer from disk
+  when the in-memory entry is gone, and a job cut off mid-flight is
+  marked `failed` (`interrupted_by_reload`) with a failed callback
+  to the bot. Finished jobs are kept at most 24 h (max 8 jobs /
+  64 MB), then dropped from memory and disk.
 
 ## Endpoints
 
 | Route | Auth | What it does |
 |---|---|---|
-| `GET /health` | none | `{"ok": true, "engine": "ocr-space", "queued": N, "quota": {...}, "jobs": {...}}` — also the keep-alive ping (Cloady pauses apps after 7 idle days; the proxy-watchdog cron pings this every 10 min) |
+| `GET /health` | none | `{"ok": true, "engine": "ocr-space", "queued": N, "quota": {...}, "jobs": {...}}` |
 | `POST /convert` | `Bearer <CONVERTER_SECRET>` | Headers: `X-Convert-Job-Id`, `X-Convert-Filename` (URL-encoded), `X-Convert-Callback`, optional `X-Convert-Language` (`ar` / `ar-classical` / `en`). Body: raw PDF/image bytes (≤10 MB). → `202 {"job_id": ...}` |
 | `GET /job/<id>` | Bearer | Job result when done (`epub_b64`, `pages`, `language`, …) |
 | `GET /txt/<id>` | Bearer | Assembled plain text of a finished job |
@@ -43,22 +45,38 @@ status: "failed", error}`. Retried 3 times.
 | `CONVERTER_HOST` | no | Default `0.0.0.0`. |
 | `CONVERTER_MAX_INPUT_MB` | no | Default `10` (matches the bot's cap). |
 | `OCRSPACE_API_URL` | no | Default `https://api.ocr.space/parse/image`. Overridable for tests. |
+| `CONVERTER_JOBS_DIR` | no | Where job records, inputs and results persist on disk. Default `jobs/` next to the code (writable under the app home on PythonAnywhere). Never `/tmp` — it may be wiped while the app is idle. |
 
-## Deploy (Cloady dashboard)
+## Deploy (PythonAnywhere Beginner, free)
 
-1. Create a new app in the existing workspace from this repo
-   (`YousefMohamd/rlibook-converter-lite`, Dockerfile at root).
-   Keep the smallest resource preset so proxy + converter stay
-   inside the free 0.5 vCPU / 1 GB.
-2. Set env vars `CONVERTER_SECRET` (same value as the Worker
-   secret — paste it in the dashboard, never in chat) and
-   `OCRSPACE_API_KEY` (free key from ocr.space/ocrapi).
-3. Deploy. Verify `GET <app-url>/health` returns `{"ok": true, ...}`.
-4. Set the Worker secret `CONVERTER_URL` to the app URL
+1. Create the Beginner account (username/email/password — no card
+   at signup). Create a web app (Python 3.12, manual config).
+2. In a console: `git clone` this repo (`YousefMohamd/rlibook-converter-lite`)
+   and `pip install --user -r requirements.txt` (PyMuPDF + requests —
+   both on the PythonAnywhere allowlist, as are `api.ocr.space` and
+   `*.workers.dev` for the bot callback).
+3. In the web app's WSGI configuration file, point it at this repo
+   and import `application` from `wsgi.py` (see the docstring there).
+4. Set env vars `CONVERTER_SECRET` (same value as the Worker secret
+   — paste it in the dashboard yourself, never in chat) and
+   `OCRSPACE_API_KEY` (free key from ocr.space/ocrapi) in the web
+   app's env section. Reload the app.
+5. Verify `GET <app-url>/health` returns `{"ok": true, ...}`.
+6. Set the Worker secret `CONVERTER_URL` to the app URL
    (no bot code change, no redeploy needed — secrets are read
    per request). Verify a 2-page PDF converts end to end.
-5. Add `<app-url>/health` to `~/workspace/rlibook-proxy-origins.conf`
-   so the proxy-watchdog cron pings it every 10 minutes.
+7. **Monthly renewal:** unused free web apps expire after 1 month
+   (from Jan 2026) — renew via the emailed link every month or the
+   converter goes offline. No watchdog keep-alive ping is needed
+   (PythonAnywhere web apps do not sleep).
+
+## Deploy (Cloady dashboard — NOT USED, kept for reference)
+
+Ruled out 2026-11-27: the existing proxy already subscribes the
+entire free 0.5 vCPU / 1 GB, so a second app would push the whole
+workspace over the free threshold and make it billable. (The
+0.5× split was rejected for the same reason — it risks pausing
+the live proxy.) Steps below are historical only.
 
 ## Limits (honest)
 
@@ -78,12 +96,19 @@ status: "failed", error}`. Retried 3 times.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-CONVERTER_SECRET=test-secret .venv/bin/python -m pytest tests/ -v
+CONVERTER_SECRET=test-secret .venv/bin/python tests/test_lite.py
+CONVERTER_SECRET=test-secret .venv/bin/python tests/test_wsgi_persistence.py
+CONVERTER_SECRET=test-secret .venv/bin/python tests/test_live.py  # opt-in, real OCR.space demo key
 ```
 
 `tests/test_lite.py` covers: EPUB validity (mimetype first +
 stored, RTL Arabic chapters), PDF chunking (≤3 pages, ≤1 MB),
-auth enforcement (401 without secret), `/health` shape, and a
-full end-to-end submit → fake-OCR.space → callback → valid EPUB
-round-trip. `tests/test_live.py` (opt-in, needs a real
-OCR.space key via env) does a real 2-page OCR call.
+auth enforcement (401 without secret), `/health` shape, a full
+end-to-end submit → fake-OCR.space → callback → valid EPUB
+round-trip, and disk persistence of the job (record + input +
+result on disk). `tests/test_wsgi_persistence.py` covers: the
+WSGI app (`GET /health`, full `/convert` flow, 401/413), a job
+surviving a real process restart (fresh server, same jobs dir),
+and an interrupted job becoming `failed`/`interrupted_by_reload`
+with a failed callback on startup. `tests/test_live.py` (opt-in,
+uses the public OCR.space demo key) does a real 2-page OCR call.
