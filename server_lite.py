@@ -324,9 +324,16 @@ def _ocr_space_call(
         "scale": "true",
     }
     data.update(payload)
+    # When OCRSPACE_API_URL points at our own relay Worker (Cloudflare
+    # egress is not E580-blocked by OCR.space; PythonAnywhere's shared
+    # outbound IP is), the relay requires the same Bearer auth as
+    # /convert. Direct api.ocr.space calls need no Authorization header.
+    headers = {}
+    if "api.ocr.space" not in OCRSPACE_URL:
+        headers["Authorization"] = f"Bearer {SECRET}"
     try:
         resp = requests.post(
-            OCRSPACE_URL, data=data, files=files, timeout=OCR_TIMEOUT_S
+            OCRSPACE_URL, data=data, files=files, headers=headers, timeout=OCR_TIMEOUT_S
         )
     except requests.RequestException as e:
         raise RuntimeError(f"ocr_space_request_failed: {e}") from e
