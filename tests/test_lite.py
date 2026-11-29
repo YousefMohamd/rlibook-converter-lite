@@ -12,6 +12,16 @@ Checks:
     (<=3 pages per OCR.space call, the free-tier cap)
   - auth: 401 without the secret, 400 without job id / callback
   - /health shape
+  - direction: no header -> legacy exactly (no page-progression-
+    direction, chapter dir="ltr", no direction CSS); rtl/ltr ->
+    OPF page-progression-direction + HTML dir + CSS direction;
+    auto -> rtl for Arabic-majority, ltr for English; invalid
+    value -> 400; resolved direction stored on the job (/job +
+    callback payload)
+  - title cleaning: "كيف_تحفظ_كيف_تقرأ_كيف_تفهم_RliBook_tg" ->
+    "كيف تحفظ كيف تقرأ كيف تفهم" in OPF + cover; cover title
+    wraps on word boundaries only (word-break: normal, no
+    break-all)
   - full round-trip: submit 2-page PDF -> fake OCR -> callback
     arrives with status done + a valid EPUB + pages=2
   - failed OCR -> callback status failed
@@ -168,6 +178,87 @@ def main():
     check("lang auto -> auto", server_lite._ocr_language("auto") == "auto")
     check("never sends ara", server_lite._ocr_language("ar") != "ara")
 
+    # --- unit: direction parameter (build_epub) ---
+    def epub_parts(data):
+        zz = zipfile.ZipFile(io.BytesIO(data))
+        return {n: zz.read(n).decode() for n in zz.namelist()}
+
+    ar_pages = ["هذا نص عربي للاختبار", "صفحة عربية ثانية"]
+    en_pages = ["This is English text.", "Second English page."]
+    legacy = epub_parts(server_lite.build_epub("test book", ar_pages + en_pages, "ar"))
+    check("default: no page-progression-direction",
+          "page-progression-direction" not in legacy["OEBPS/content.opf"])
+    check("default: chapter html keeps legacy dir=ltr",
+          'dir="ltr"' in legacy["OEBPS/chap1.xhtml"])
+    check("default: no direction CSS in chapter",
+          "direction:" not in legacy["OEBPS/chap1.xhtml"])
+    check("default: per-page arabic div still rtl",
+          'dir="rtl" lang="ar"' in legacy["OEBPS/chap1.xhtml"])
+    check("default: cover page present",
+          "OEBPS/cover.xhtml" in legacy)
+    check("default: cover is first in spine",
+          legacy["OEBPS/content.opf"].index("cover") < legacy["OEBPS/content.opf"].index("chap1.xhtml"))
+
+    rtl = epub_parts(server_lite.build_epub("test book", ar_pages, "ar", direction="rtl"))
+    check("rtl: opf page-progression-direction=rtl",
+          'page-progression-direction="rtl"' in rtl["OEBPS/content.opf"])
+    check("rtl: chapter html dir=rtl",
+          'dir="rtl"' in rtl["OEBPS/chap1.xhtml"])
+    check("rtl: CSS direction rtl",
+          "direction:rtl" in rtl["OEBPS/chap1.xhtml"])
+    check("rtl: cover html dir=rtl",
+          'dir="rtl"' in rtl["OEBPS/cover.xhtml"])
+
+    ltr = epub_parts(server_lite.build_epub("test book", en_pages, "en", direction="ltr"))
+    check("ltr: opf page-progression-direction=ltr",
+          'page-progression-direction="ltr"' in ltr["OEBPS/content.opf"])
+    check("ltr: chapter html dir=ltr",
+          'dir="ltr"' in ltr["OEBPS/chap1.xhtml"])
+    check("ltr: CSS direction ltr",
+          "direction:ltr" in ltr["OEBPS/chap1.xhtml"])
+
+    auto_ar = epub_parts(server_lite.build_epub("كتاب عربي", ar_pages, "ar", direction="auto"))
+    check("auto arabic -> rtl",
+          'page-progression-direction="rtl"' in auto_ar["OEBPS/content.opf"])
+    auto_en = epub_parts(server_lite.build_epub("english book", en_pages, "en", direction="auto"))
+    check("auto english -> ltr",
+          'page-progression-direction="ltr"' in auto_en["OEBPS/content.opf"])
+    auto_mixed = epub_parts(server_lite.build_epub("mixed", ar_pages + en_pages[:1], "mixed", direction="auto"))
+    check("auto arabic-majority mixed -> rtl",
+          'page-progression-direction="rtl"' in auto_mixed["OEBPS/content.opf"])
+
+    # --- unit: title cleaning ---
+    check("clean title strips _RliBook_tg + underscores",
+          server_lite.clean_title("كيف_تحفظ_كيف_تقرأ_كيف_تفهم_RliBook_tg.pdf")
+          == "كيف تحفظ كيف تقرأ كيف تفهم")
+    check("clean title strips _tg",
+          server_lite.clean_title("my_book_tg.pdf") == "my book")
+    check("clean title strips _RliBook",
+          server_lite.clean_title("my_book_RliBook.pdf") == "my book")
+    check("clean title keeps plain titles",
+          server_lite.clean_title("my book.pdf") == "my book")
+    check("clean title empty -> book",
+          server_lite.clean_title(".pdf") == "book")
+
+    # --- unit: cover title wraps on word boundaries only ---
+    cover = epub_parts(server_lite.build_epub(
+        server_lite.clean_title("كيف_تحفظ_كيف_تقرأ_كيف_تفهم_RliBook_tg.pdf"),
+        ar_pages, "ar", direction="rtl"))["OEBPS/cover.xhtml"]
+    check("cover shows cleaned title, no underscores",
+          "كيف تحفظ كيف تقرأ كيف تفهم" in cover
+          and "كيف_تحفظ" not in cover and "_RliBook_tg" not in cover)
+    check("cover title has word boundaries (spaces)",
+          "كيف تحفظ" in cover)
+    check("cover css word-break normal, never break-all",
+          "word-break:normal" in cover and "break-all" not in cover)
+    check("cover css overflow-wrap normal",
+          "overflow-wrap:normal" in cover)
+    opf_clean = epub_parts(server_lite.build_epub(
+        server_lite.clean_title("كيف_تحفظ_كيف_تقرأ_كيف_تفهم_RliBook_tg.pdf"),
+        ar_pages, "ar"))["OEBPS/content.opf"]
+    check("opf title is cleaned title",
+          "<dc:title>كيف تحفظ كيف تقرأ كيف تفهم</dc:title>" in opf_clean)
+
     # --- servers: fake OCR + fake callback + lite service ---
     ocr_srv = ThreadingHTTPServer(("127.0.0.1", FAKE_OCR_PORT), FakeOCR)
     cb_srv = ThreadingHTTPServer(("127.0.0.1", CB_PORT), FakeCallback)
@@ -275,6 +366,115 @@ def main():
                 "ocr call language=auto (never ara)",
                 b'name="language"\r\n\r\nauto' in ocr_requests[0],
             )
+
+        # --- direction header validation ---
+        import urllib.parse as _up
+        status, _ = http(
+            "POST",
+            f"http://127.0.0.1:{LITE_PORT}/convert",
+            data=pdf2,
+            headers={
+                "Content-Type": "application/pdf",
+                f"Authorization": f"Bearer {SECRET}",
+                "X-Convert-Job-Id": "job-bad-direction",
+                "X-Convert-Callback": f"http://127.0.0.1:{CB_PORT}/convert-callback",
+                "X-Convert-Direction": "sideways",
+            },
+        )
+        check("invalid direction -> 400", status == 400, f"got {status}")
+        n_cb_before = len(callbacks)
+        status, _ = http(
+            "POST",
+            f"http://127.0.0.1:{LITE_PORT}/convert",
+            data=pdf2,
+            headers={
+                "Content-Type": "application/pdf",
+                f"Authorization": f"Bearer {SECRET}",
+                "X-Convert-Job-Id": "job-bad-direction2",
+                "X-Convert-Callback": f"http://127.0.0.1:{CB_PORT}/convert-callback",
+                "X-Convert-Direction": "RTL ",
+            },
+        )
+        check("direction value is case/space tolerant (RTL -> 202)", status == 202, f"got {status}")
+        if status == 202:
+            # Drain its callback before the next section clears the list,
+            # or it would pollute the rtl job's callback.
+            wait_for(lambda: len(callbacks) > n_cb_before, what="callback for RTL job")
+
+        # --- round-trip with X-Convert-Direction: rtl + bot filename ---
+        ocr_requests.clear()
+        callbacks.clear()
+        job_rtl = "testjob-rtl-" + "d" * 22
+        bot_filename = _up.quote("كيف_تحفظ_كيف_تقرأ_كيف_تفهم_RliBook_tg.pdf")
+        status, body = http(
+            "POST",
+            f"http://127.0.0.1:{LITE_PORT}/convert",
+            data=pdf2,
+            headers={
+                "Content-Type": "application/pdf",
+                f"Authorization": f"Bearer {SECRET}",
+                "X-Convert-Job-Id": job_rtl,
+                "X-Convert-Filename": bot_filename,
+                "X-Convert-Callback": f"http://127.0.0.1:{CB_PORT}/convert-callback",
+                "X-Convert-Direction": "rtl",
+            },
+        )
+        check("submit rtl -> 202", status == 202, f"got {status}")
+        got_cb = wait_for(lambda: len(callbacks) >= 1, what="callback for rtl job")
+        check("rtl callback arrives", got_cb)
+        if got_cb:
+            cb = callbacks[0]
+            check("rtl callback direction=rtl", cb.get("direction") == "rtl", str(cb.get("direction")))
+            epub_rtl = base64.b64decode(cb.get("epub_b64", ""))
+            parts = {n: zipfile.ZipFile(io.BytesIO(epub_rtl)).read(n).decode()
+                     for n in zipfile.ZipFile(io.BytesIO(epub_rtl)).namelist()}
+            check("rtl epub opf ppd=rtl",
+                  'page-progression-direction="rtl"' in parts["OEBPS/content.opf"])
+            check("rtl epub chapter dir=rtl",
+                  'dir="rtl"' in parts["OEBPS/chap1.xhtml"])
+            check("rtl epub opf title cleaned",
+                  "<dc:title>كيف تحفظ كيف تقرأ كيف تفهم</dc:title>" in parts["OEBPS/content.opf"],
+                  parts["OEBPS/content.opf"][:600])
+            check("rtl epub cover title cleaned, no underscores",
+                  "كيف تحفظ كيف تقرأ كيف تفهم" in parts["OEBPS/cover.xhtml"]
+                  and "_RliBook_tg" not in parts["OEBPS/cover.xhtml"])
+            check("rtl epub cover never break-all",
+                  "break-all" not in parts["OEBPS/cover.xhtml"])
+            status, body = http(
+                "GET",
+                f"http://127.0.0.1:{LITE_PORT}/job/{job_rtl}",
+                headers={f"Authorization": f"Bearer {SECRET}"},
+            )
+            check("GET /job reflects direction=rtl",
+                  status == 200 and json.loads(body).get("direction") == "rtl",
+                  f"got {status} {body[:200]}")
+
+        # --- round-trip WITHOUT the header: direction unchanged ---
+        callbacks.clear()
+        job_plain = "testjob-plain-" + "e" * 20
+        status, body = http(
+            "POST",
+            f"http://127.0.0.1:{LITE_PORT}/convert",
+            data=pdf2,
+            headers={
+                "Content-Type": "application/pdf",
+                f"Authorization": f"Bearer {SECRET}",
+                "X-Convert-Job-Id": job_plain,
+                "X-Convert-Filename": "plain.pdf",
+                "X-Convert-Callback": f"http://127.0.0.1:{CB_PORT}/convert-callback",
+            },
+        )
+        check("submit no-direction -> 202", status == 202, f"got {status}")
+        got_cb = wait_for(lambda: len(callbacks) >= 1, what="callback for plain job")
+        check("plain callback arrives", got_cb)
+        if got_cb:
+            cb = callbacks[0]
+            check("plain callback direction=null (legacy)",
+                  cb.get("direction") is None, str(cb.get("direction")))
+            epub_plain = base64.b64decode(cb.get("epub_b64", ""))
+            opf_plain = zipfile.ZipFile(io.BytesIO(epub_plain)).read("OEBPS/content.opf").decode()
+            check("plain epub has no page-progression-direction",
+                  "page-progression-direction" not in opf_plain)
 
         # --- chunking: 7-page PDF -> 3 calls (3+3+1) ---
         ocr_requests.clear()

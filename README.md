@@ -26,14 +26,19 @@ the result back to the bot's `/convert-callback`.
 | Route | Auth | What it does |
 |---|---|---|
 | `GET /health` | none | `{"ok": true, "engine": "ocr-space", "queued": N, "quota": {...}, "jobs": {...}}` |
-| `POST /convert` | `Bearer <CONVERTER_SECRET>` | Headers: `X-Convert-Job-Id`, `X-Convert-Filename` (URL-encoded), `X-Convert-Callback`, optional `X-Convert-Language` (`ar` / `ar-classical` / `en`). Body: raw PDF/image bytes (≤10 MB). → `202 {"job_id": ...}` |
+| `POST /convert` | `Bearer <CONVERTER_SECRET>` | Headers: `X-Convert-Job-Id`, `X-Convert-Filename` (URL-encoded), `X-Convert-Callback`, optional `X-Convert-Language` (`ar` / `ar-classical` / `en`), optional `X-Convert-Direction` (`rtl` / `ltr` / `auto`; absent = legacy behaviour exactly — no book-level direction; any other value → `400`). Body: raw PDF/image bytes (≤10 MB). → `202 {"job_id": ...}` |
 | `GET /job/<id>` | Bearer | Job result when done (`epub_b64`, `pages`, `language`, …) |
 | `GET /txt/<id>` | Bearer | Assembled plain text of a finished job |
 
 Callback payload (to the bot): `{job_id, status: "done",
 filename: "<name>.epub", epub_b64, quality: "standard", engine:
-"ocr-space", language: "ar|en|mixed", pages}` or `{job_id,
-status: "failed", error}`. Retried 3 times.
+"ocr-space", language: "ar|en|mixed", pages, direction:
+"rtl"|"ltr"|null}` or `{job_id, status: "failed", error}`. Retried
+3 times. The EPUB title is cleaned from the filename
+(underscores → spaces, trailing `_RliBook_tg` / `_tg` stripped)
+and used in the OPF metadata and on the generic dark placeholder
+cover page (`OEBPS/cover.xhtml`, first in the spine), whose title
+wraps on word boundaries only.
 
 ## Environment variables
 

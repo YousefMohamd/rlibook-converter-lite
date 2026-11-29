@@ -14,6 +14,16 @@ the bot already implements (v4.8.44, src/convert.ts + handlers.ts):
     X-Convert-Filename: <url-encoded original file name>
     X-Convert-Callback: <the bot's /convert-callback URL>
     X-Convert-Language: <optional: ar | ar-classical | en>
+    X-Convert-Direction: <optional: rtl | ltr | auto — book reading
+      direction. Absent = legacy behaviour exactly (no book-level
+      direction). rtl/ltr set dir on the HTML elements + CSS
+      `direction:` + OPF page-progression-direction. auto detects
+      from the book (Arabic-majority -> rtl, else ltr). Any other
+      value -> 400. The resolved direction is stored on the job and
+      returned by GET /job/<id> and in the callback payload.
+      The EPUB title is cleaned from the filename (underscores ->
+      spaces, trailing _RliBook_tg / _tg suffix stripped) and used
+      in the OPF metadata and on the generic dark placeholder cover.
     Body: raw file bytes (max CONVERTER_MAX_INPUT_MB, default 10)
     -> 202 {"job_id": "<same id>"} immediately; one worker thread
        processes jobs serially (memory stays bounded).
@@ -23,7 +33,7 @@ the bot already implements (v4.8.44, src/convert.ts + handlers.ts):
     {"job_id": ..., "status": "done", "filename": "<name>.epub",
      "epub_b64": "<base64 EPUB>", "quality": "standard",
      "engine": "ocr-space", "language": "<ar|en|mixed>",
-     "pages": <n>}
+     "pages": <n>, "direction": "<rtl|ltr|null>"}
     or {"job_id": ..., "status": "failed", "error": "<reason>"}
     Retried 3 times.
 
@@ -143,7 +153,15 @@ _JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # ~/workspace/rlibook-followup-bot/converter/server.py (build_epub +
 # helpers) so this service stays self-contained: no torch, no GPU
 # engine imports. Direction is per PAGE: a mostly-Arabic page is
-# wrapped in <div dir="rtl" lang="ar">.
+# wrapped in <div dir="rtl" lang="ar">. Book-level direction is
+# separate (see build_epub): absent X-Convert-Direction means the
+# legacy behaviour exactly (html dir="ltr", no CSS direction, no
+# page-progression-direction); rtl/ltr/auto set it on the HTML
+# element(s) + CSS + OPF spine. The EPUB also opens with a generic
+# dark placeholder cover page (cover.xhtml) carrying the cleaned
+# title — its CSS wraps on word boundaries only (word-break:
+# normal, never break-all), so a reader never splits a word
+# mid-word on the cover.
 PAGES_PER_CHAPTER = 50
 
 
@@ -197,9 +215,88 @@ def _markdown_to_xhtml_body(md: str) -> str:
     return "\n".join(out)
 
 
-def build_epub(title: str, page_markdowns: list[str], language: str = "en") -> bytes:
+def clean_title(filename: str) -> str:
+    """Title from an uploaded filename.
+
+    Strips the extension and the bot's trailing suffix
+    (``_RliBook_tg``, or the same ``_tg``-style suffix on its own),
+    then turns underscores into spaces so the title is real words
+    (a reader wraps it on word boundaries instead of splitting one
+    long underscore-joined token mid-word, e.g. "RliBo / ok_tg").
+    """
+    base = filename.rsplit(".", 1)[0] if "." in filename else filename
+    for suffix in ("_RliBook_tg", "_RliBook", "_tg"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    title = re.sub(r"\s+", " ", base.replace("_", " ")).strip()
+    return title or "book"
+
+
+def _resolve_direction(direction, page_markdowns: list[str]):
+    """Resolve a requested book direction to "rtl"/"ltr" or None.
+
+    None = legacy behaviour (no book-level direction at all).
+    "auto" = the same Arabic-majority heuristic the per-page
+    wrapping already uses (_is_arabic): mostly-Arabic book -> rtl,
+    otherwise ltr. "rtl"/"ltr" pass through unchanged.
+    """
+    if direction is None:
+        return None
+    if direction == "auto":
+        if not page_markdowns:
+            return "ltr"
+        arabic = sum(1 for md in page_markdowns if _is_arabic(md))
+        return "rtl" if arabic * 2 > len(page_markdowns) else "ltr"
+    return direction
+
+
+def build_epub(title: str, page_markdowns: list[str], language: str = "en",
+               direction=None) -> bytes:
     """Build a minimal valid EPUB 3 from one Markdown string per page.
-    Stdlib only."""
+    Stdlib only.
+
+    direction: None (default) = legacy behaviour exactly — chapter
+    <html> keeps dir="ltr", no direction CSS, no
+    page-progression-direction in the OPF. "rtl"/"ltr" set dir on
+    the HTML elements + CSS `direction:` + OPF
+    page-progression-direction. "auto" resolves via
+    _resolve_direction (Arabic-majority book -> rtl, else ltr).
+    Per-page <div dir="rtl"> wrapping is unchanged in all cases.
+    """
+    resolved = _resolve_direction(direction, page_markdowns)
+    dir_attr = f' dir="{resolved}"' if resolved else ' dir="ltr"'
+    dir_css = (
+        f"html{{direction:{resolved}}}body{{direction:{resolved}}}"
+        if resolved
+        else ""
+    )
+    # Generic dark placeholder cover: cleaned title only, no image
+    # (real cover images are a later design item). The title wraps
+    # on word boundaries only — word-break: normal, never break-all.
+    cover_style = (
+        "body{background:#1a1a1a;color:#f5f5f5;text-align:center}"
+        "h1.cover-title{overflow-wrap:normal;word-break:normal}"
+    )
+    cover_xhtml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<!DOCTYPE html>\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml" '
+        'xmlns:epub="http://www.idpf.org/2007/ops" lang="en"'
+        + dir_attr
+        + ">\n"
+        "<head><title>"
+        + xml_escape(title)
+        + "</title><style>"
+        + dir_css
+        + cover_style
+        + "</style></head>\n<body>\n"
+        '<h1 class="cover-title" epub:type="cover"'
+        + (f' dir="{resolved}"' if resolved else "")
+        + ">"
+        + xml_escape(title)
+        + "</h1>\n</body>\n</html>\n"
+    )
     chapters: list[tuple[str, str]] = []
     for start in range(0, len(page_markdowns), PAGES_PER_CHAPTER):
         chunk = page_markdowns[start : start + PAGES_PER_CHAPTER]
@@ -214,10 +311,14 @@ def build_epub(title: str, page_markdowns: list[str], language: str = "en") -> b
         xhtml = (
             '<?xml version="1.0" encoding="utf-8"?>\n'
             '<!DOCTYPE html>\n'
-            '<html xmlns="http://www.w3.org/1999/xhtml" lang="en" dir="ltr">\n'
+            '<html xmlns="http://www.w3.org/1999/xhtml" lang="en"'
+            + dir_attr
+            + ">\n"
             "<head><title>"
             + xml_escape(f"{title} — part {n}")
-            + "</title></head>\n<body>\n"
+            + "</title>"
+            + (f"<style>{dir_css}</style>" if dir_css else "")
+            + "</head>\n<body>\n"
             + "\n".join(page_bodies)
             + "\n</body>\n</html>\n"
         )
@@ -226,14 +327,22 @@ def build_epub(title: str, page_markdowns: list[str], language: str = "en") -> b
         chapters = [("chap1.xhtml", '<?xml version="1.0" encoding="utf-8"?>\n<html xmlns="http://www.w3.org/1999/xhtml"><head><title>'
                     + xml_escape(title) + '</title></head><body><p>(empty)</p></body></html>\n')]
 
-    manifest = []
-    spine = []
-    nav_points = []
+    all_files = [("cover.xhtml", cover_xhtml)] + chapters
+    manifest = [
+        '<item id="cover" href="cover.xhtml" media-type="application/xhtml+xml"/>'
+    ]
+    spine = ['<itemref idref="cover"/>']
+    nav_points = ['<li><a href="cover.xhtml">Cover</a></li>']
     for i, (fname, _body) in enumerate(chapters):
         manifest.append(f'<item id="c{i}" href="{fname}" media-type="application/xhtml+xml"/>')
         spine.append(f'<itemref idref="c{i}"/>')
         nav_points.append(f'<li><a href="{fname}">Part {i + 1}</a></li>')
     lang = language if language in ("ar", "en") else "en"
+    spine_open = (
+        f'<spine page-progression-direction="{resolved}">'
+        if resolved
+        else "<spine>"
+    )
     opf = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="bookid" version="3.0">\n'
@@ -246,13 +355,17 @@ def build_epub(title: str, page_markdowns: list[str], language: str = "en") -> b
         "</metadata>\n<manifest>\n"
         '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>\n'
         + "\n".join(manifest)
-        + "\n</manifest>\n<spine>\n"
+        + "\n</manifest>\n"
+        + spine_open
+        + "\n"
         + "\n".join(spine)
         + "\n</spine>\n</package>\n"
     )
     nav = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">\n'
+        '<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"'
+        + (f' dir="{resolved}"' if resolved else "")
+        + ">\n"
         "<head><title>Contents</title></head>\n<body>\n"
         '<nav epub:type="toc"><ol>\n' + "\n".join(nav_points) + "\n</ol></nav>\n</body>\n</html>\n"
     )
@@ -271,7 +384,7 @@ def build_epub(title: str, page_markdowns: list[str], language: str = "en") -> b
         z.writestr("META-INF/container.xml", container)
         z.writestr("OEBPS/content.opf", opf)
         z.writestr("OEBPS/nav.xhtml", nav)
-        for fname, body in chapters:
+        for fname, body in all_files:
             z.writestr(f"OEBPS/{fname}", body)
     return buf.getvalue()
 
@@ -678,8 +791,10 @@ def _process_job(job: dict) -> None:
             page_texts = _ocr_pdf(data, language)
             pages_n = len(page_texts)
         lang = _detect_language(page_texts)
-        title = filename.rsplit(".", 1)[0] if "." in filename else filename
-        epub = build_epub(title or "book", page_texts, lang)
+        title = clean_title(filename)
+        direction = job.get("direction")
+        effective_direction = _resolve_direction(direction, page_texts)
+        epub = build_epub(title, page_texts, lang, direction=direction)
         secs = time.time() - t0
         log.info(
             "job %s done: %d pages, %d bytes epub, %.1fs, lang=%s",
@@ -700,6 +815,7 @@ def _process_job(job: dict) -> None:
             "engine": "ocr-space",
             "language": lang,
             "pages": pages_n,
+            "direction": effective_direction,
         }
         _store_result(job_id, {**payload, "txt": txt})
         with _results_lock:
@@ -805,6 +921,10 @@ def handle_convert(headers: dict, body: bytes | None) -> tuple[int, dict]:
         headers.get("x-convert-filename") or "book.pdf"
     )
     language = (headers.get("x-convert-language") or "auto").strip().lower()
+    direction_raw = (headers.get("x-convert-direction") or "").strip().lower()
+    if direction_raw and direction_raw not in ("rtl", "ltr", "auto"):
+        return 400, {"ok": False, "error": "invalid direction"}
+    direction = direction_raw or None
     mime = (headers.get("content-type") or "application/pdf").split(";")[0].strip()
     if mime not in (
         "application/pdf",
@@ -824,6 +944,7 @@ def handle_convert(headers: dict, body: bytes | None) -> tuple[int, dict]:
         "filename": filename,
         "mime": mime,
         "language_override": language,
+        "direction": direction,
         "callback_url": callback_url,
         "created_at": time.time(),
         "status": "queued",
@@ -841,6 +962,7 @@ def handle_convert(headers: dict, body: bytes | None) -> tuple[int, dict]:
         "data": body,
         "callback_url": callback_url,
         "language_override": language,
+        "direction": direction,
     })
     log.info(
         "job %s queued: %s (%d bytes, %s)",
@@ -867,6 +989,7 @@ def handle_job(headers: dict, job_id: str) -> tuple[int, dict]:
         "engine": res.get("engine"),
         "language": res.get("language"),
         "pages": res.get("pages"),
+        "direction": res.get("direction"),
         "error": res.get("error", ""),
     }
 
