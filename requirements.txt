@@ -1,5 +1,7 @@
 # RliBook converter-lite — base requirements (the server itself).
 # Stdlib-only except PyMuPDF (split PDFs into <=3-page chunks,
-# render fallback JPEGs) and requests (OCR.space calls).
+# render fallback JPEGs) and requests (OCR.space calls). Pillow is
+# for POST /compress (compress.py: downscale embedded images).
 PyMuPDF>=1.24
 requests>=2.32
+Pillow>=10.0

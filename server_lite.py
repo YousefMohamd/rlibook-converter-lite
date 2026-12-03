@@ -37,6 +37,23 @@ the bot already implements (v4.8.44, src/convert.ts + handlers.ts):
     or {"job_id": ..., "status": "failed", "error": "<reason>"}
     Retried 3 times.
 
+  POST /compress
+    Authorization: Bearer <CONVERTER_SECRET>
+    Content-Type: application/pdf | application/epub+zip
+    Body: raw file bytes (max CONVERTER_MAX_INPUT_MB, default 10)
+    ?max_dpi=<72..300, default 150> (image DPI target; PDF honors it
+    directly, EPUB maps it to a max image width: 150->1200px,
+    100->800px, 72->576px — the three choices the bot offers,
+    150 recommended)
+    -> 200 with the compressed file as the body (same content
+       type), plus X-Compress-Original-Bytes / X-Compress-Bytes /
+       X-Compress-Saved-Pct headers. A corrupt input returns the
+       ORIGINAL bytes with X-Compress-Error set, so delivery never
+       breaks. Nothing is stored on disk. See compress.py.
+    Only public catalog books get compressed automatically in the
+    delivery path; a user's PERSONAL book must NOT be compressed
+    without their explicit choice in the Add-a-book flow.
+
   GET /health -> {"ok": true, "engine": "ocr-space", "queued": N,
                   "engines": {"ocr-space": {"available": bool,
                   "note": str}}, "quota": {"calls_today": N,
@@ -1007,6 +1024,92 @@ def handle_txt(headers: dict, job_id: str) -> tuple[int, dict]:
     }
 
 
+# ---------------------------------------------------------------- /compress
+# Binary (non-JSON) route: handled by dispatch_file() below, NOT by
+# dispatch(), so the JSON contract of every other route is untouched.
+# Both shims (http.server + WSGI) call dispatch_file() first.
+
+def _compress_error(status: int, message: str) -> tuple[int, str, bytes, dict]:
+    return (
+        status,
+        "application/json",
+        json.dumps({"ok": False, "error": message}).encode(),
+        {},
+    )
+
+
+def handle_compress(headers: dict, body: bytes | None,
+                    query: dict) -> tuple[int, str, bytes, dict]:
+    """POST /compress -> (status, content_type, data, extra_headers).
+
+    Same Bearer auth as /convert. File in the body, nothing stored
+    on disk. Corrupt input -> the ORIGINAL bytes back (200) with
+    X-Compress-Error set, so the bot can still deliver the book.
+    """
+    if not _auth_ok(headers):
+        return _compress_error(401, "unauthorized")
+    if body is None or len(body) == 0:
+        return _compress_error(400, "no file supplied")
+    if len(body) > MAX_INPUT_BYTES:
+        return _compress_error(413, "file too large")
+    try:
+        max_dpi = int(query.get("max_dpi", ["150"])[0])
+    except (ValueError, TypeError):
+        return _compress_error(400, "invalid max_dpi")
+    if not 72 <= max_dpi <= 300:
+        return _compress_error(400, "max_dpi out of range 72..300")
+    mime = (headers.get("content-type") or "").split(";")[0].strip()
+    import compress as _compress  # lazy: no fitz/Pillow at import time
+
+    if mime == "application/pdf":
+        kind, out_mime = "pdf", "application/pdf"
+    elif mime in ("application/epub+zip", "application/epub"):
+        kind, out_mime = "epub", "application/epub+zip"
+    elif mime in ("", "application/octet-stream"):
+        kind = _compress.detect_kind(body)
+        if kind is None:
+            return _compress_error(415, "unsupported type")
+        out_mime = ("application/pdf" if kind == "pdf"
+                    else "application/epub+zip")
+    else:
+        return _compress_error(415, "unsupported type")
+    if kind == "pdf":
+        result, stats = _compress.compress_pdf(body, max_dpi=max_dpi)
+    else:
+        # EPUB has no DPI — the DPI choice maps to a max image
+        # width, linear in the DPI (150 -> 1200 px, 100 -> 800 px,
+        # 72 -> 576 px — the three choices the bot offers, 150
+        # recommended). Images already narrower are never upscaled.
+        max_width = max(1, round(1200 * max_dpi / 150))
+        result, stats = _compress.compress_epub(body, max_width=max_width)
+    extra = {
+        "X-Compress-Original-Bytes": str(stats["original_bytes"]),
+        "X-Compress-Bytes": str(stats["compressed_bytes"]),
+        "X-Compress-Saved-Pct": f"{stats['saved_pct']:.1f}",
+    }
+    if stats.get("error"):
+        extra["X-Compress-Error"] = str(stats["error"])[:200]
+    log.info(
+        "compress %s: %d -> %d bytes (%.1f%% saved, images %d/%d)%s",
+        kind, stats["original_bytes"], stats["compressed_bytes"],
+        stats["saved_pct"], stats["images_downscaled"],
+        stats["images_processed"],
+        f" error={stats['error']}" if stats.get("error") else "",
+    )
+    return 200, out_mime, result, extra
+
+
+def dispatch_file(method: str, path: str, headers: dict,
+                  body: bytes | None) -> tuple[int, str, bytes, dict] | None:
+    """Binary routes. Returns None when the path is not a file route
+    (caller falls back to dispatch())."""
+    parsed = urllib.parse.urlparse(path)
+    if method == "POST" and parsed.path == "/compress":
+        query = urllib.parse.parse_qs(parsed.query)
+        return handle_compress(headers, body, query)
+    return None
+
+
 def dispatch(
     method: str, path: str, headers: dict, body: bytes | None
 ) -> tuple[int, dict]:
@@ -1073,14 +1176,34 @@ class Handler(BaseHTTPRequestHandler):
         data = self.rfile.read(length)
         return (data, 200, "")
 
+    def _send_file(self, status: int, content_type: str, data: bytes,
+                   extra: dict) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in extra.items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_POST(self) -> None:  # noqa: N802 — http.server naming
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path != "/convert":
+        if parsed.path not in ("/convert", "/compress"):
             self._send_json(404, {"ok": False, "error": "not_found"})
             return
         data, status, err = self._read_upload()
         if data is None:
             self._send_json(status, {"ok": False, "error": err})
+            return
+        if parsed.path == "/compress":
+            # Binary route: dispatch_file() returns None only for
+            # non-file routes, which cannot happen here.
+            result = dispatch_file(
+                "POST", self.path, _norm_headers(self.headers), data
+            )
+            assert result is not None
+            status, content_type, out, extra = result
+            self._send_file(status, content_type, out, extra)
             return
         status, payload = dispatch(
             "POST", self.path, _norm_headers(self.headers), data

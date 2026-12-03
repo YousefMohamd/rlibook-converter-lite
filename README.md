@@ -29,6 +29,7 @@ the result back to the bot's `/convert-callback`.
 | `POST /convert` | `Bearer <CONVERTER_SECRET>` | Headers: `X-Convert-Job-Id`, `X-Convert-Filename` (URL-encoded), `X-Convert-Callback`, optional `X-Convert-Language` (`ar` / `ar-classical` / `en`), optional `X-Convert-Direction` (`rtl` / `ltr` / `auto`; absent = legacy behaviour exactly — no book-level direction; any other value → `400`). Body: raw PDF/image bytes (≤10 MB). → `202 {"job_id": ...}` |
 | `GET /job/<id>` | Bearer | Job result when done (`epub_b64`, `pages`, `language`, …) |
 | `GET /txt/<id>` | Bearer | Assembled plain text of a finished job |
+| `POST /compress` | `Bearer <CONVERTER_SECRET>` | Body: raw PDF/EPUB bytes (≤ `CONVERTER_MAX_INPUT_MB`, default 10). `?max_dpi=<72..300, default 150>` — the bot's size choice: **150 (recommended, full quality), 100 (smaller), 72 (smallest)**. PDF honours the DPI directly; EPUB maps it to a max image width (150→1200 px, 100→800 px, 72→576 px). → `200` + the compressed file, with `X-Compress-Original-Bytes` / `X-Compress-Bytes` / `X-Compress-Saved-Pct` headers. A corrupt input returns the ORIGINAL bytes with `X-Compress-Error` set, so delivery never breaks. Nothing is stored on disk. See `compress.py` + `tests/test_compress.py`. |
 
 Callback payload (to the bot): `{job_id, status: "done",
 filename: "<name>.epub", epub_b64, quality: "standard", engine:
@@ -48,7 +49,7 @@ wraps on word boundaries only.
 | `OCRSPACE_API_KEY` | yes (prod) | Free OCR.space key (25k/mo). Defaults to the public demo key `helloworld` (rate-limited, testing only) when unset. |
 | `PORT` | no | Cloady sets this. Default `8000`. |
 | `CONVERTER_HOST` | no | Default `0.0.0.0`. |
-| `CONVERTER_MAX_INPUT_MB` | no | Default `10` (matches the bot's cap). |
+| `CONVERTER_MAX_INPUT_MB` | no | Default `10` (matches the bot's cap). **User step (2026-12-01, verified 2026-12-04): set to `25` in the web app's WSGI file — add `os.environ["CONVERTER_MAX_INPUT_MB"] = "25"` before the `from wsgi import application` line (the PA web UI has no env-vars section) → Reload.** The bot's email cap is 20 MB, so a 25 MB input limit covers every book the bot will ever send (the limit is a guard, not a target); the repo default stays 10 — do NOT change it here, the WSGI value wins. |
 | `OCRSPACE_API_URL` | no | Default `https://api.ocr.space/parse/image`. Overridable for tests. |
 | `CONVERTER_JOBS_DIR` | no | Where job records, inputs and results persist on disk. Default `jobs/` next to the code (writable under the app home on PythonAnywhere). Never `/tmp` — it may be wiped while the app is idle. |
 

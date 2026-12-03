@@ -40,6 +40,7 @@ _REASONS = {
     401: "Unauthorized",
     404: "Not Found",
     413: "Payload Too Large",
+    415: "Unsupported Media Type",
     500: "Internal Server Error",
 }
 
@@ -72,6 +73,18 @@ def application(environ, start_response):
     if stream is not None and method == "POST" and length > 0:
         # Bound the read: anything over the cap is a 413 in the core.
         body = stream.read(server_lite.MAX_INPUT_BYTES + 1)
+    # Binary routes (/compress) answer with the file itself, not JSON.
+    file_result = server_lite.dispatch_file(method, path, headers, body)
+    if file_result is not None:
+        status, content_type, data, extra = file_result
+        response_headers = [
+            ("Content-Type", content_type),
+            ("Content-Length", str(len(data))),
+        ] + list(extra.items())
+        start_response(
+            f"{status} {_REASONS.get(status, 'OK')}", response_headers
+        )
+        return [data]
     status, payload = server_lite.dispatch(method, path, headers, body)
     raw = json.dumps(payload).encode()
     start_response(
